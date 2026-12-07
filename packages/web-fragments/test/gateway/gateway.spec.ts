@@ -12,10 +12,18 @@ const ENCODED_FETCHER_BODY = `globalThis.encoded = '${'z'.repeat(1000)}';`;
 
 /** A response body that sends one chunk, then fails, like a fragment server that drops the connection. */
 function failingBody(firstChunk: string): ReadableStream<Uint8Array> {
+	let cancelled = false;
 	return new ReadableStream({
 		start(controller) {
 			controller.enqueue(new TextEncoder().encode(firstChunk));
-			setTimeout(() => controller.error(new Error('fragment body failed')), 10);
+			setTimeout(() => {
+				if (!cancelled) {
+					controller.error(new Error('fragment body failed'));
+				}
+			}, 10);
+		},
+		cancel() {
+			cancelled = true;
 		},
 	});
 }
