@@ -263,7 +263,19 @@ function nodeToWebResponse(
 		outboundServerResponse.writeHead(response.status, response.statusText);
 
 		if (response.body) {
-			stream.Readable.fromWeb(response.body as streamWeb.ReadableStream<any>).pipe(outboundServerResponse);
+			// pipe() doesn't handle errors: a body that fails halfway (e.g. the fragment server drops the connection)
+			// would emit an unhandled 'error' event and terminate the process. pipeline() destroys both streams on
+			// error instead, which aborts just this response; its headers are already sent, so that's all we can do.
+			stream.pipeline(
+				stream.Readable.fromWeb(response.body as streamWeb.ReadableStream<any>),
+				outboundServerResponse,
+				(error) => {
+					// ERR_STREAM_PREMATURE_CLOSE means the client went away, which isn't worth logging
+					if (error && (error as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+						console.error('web-fragments: a fragment response body failed while it was being sent', error);
+					}
+				},
+			);
 		} else {
 			outboundServerResponse.end();
 		}

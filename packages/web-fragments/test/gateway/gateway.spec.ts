@@ -10,6 +10,16 @@ import streamWeb from 'node:stream/web';
 
 const ENCODED_FETCHER_BODY = `globalThis.encoded = '${'z'.repeat(1000)}';`;
 
+/** A response body that sends one chunk, then fails, like a fragment server that drops the connection. */
+function failingBody(firstChunk: string): ReadableStream<Uint8Array> {
+	return new ReadableStream({
+		start(controller) {
+			controller.enqueue(new TextEncoder().encode(firstChunk));
+			setTimeout(() => controller.error(new Error('fragment body failed')), 10);
+		},
+	});
+}
+
 // comment out some environments if you want to focus on testing just one or a few
 const environments = [];
 environments.push('web');
@@ -822,6 +832,77 @@ for (const environment of environments) {
 			});
 		});
 
+		// https://github.com/web-fragments/web-fragments/issues/329
+		// the web middleware hands the Response back to the caller, so this only applies to the Node.js adapter
+		if (environment !== 'web') {
+			describe(`fragment response bodies that fail while they're being sent`, () => {
+				async function expectAbortedResponseAndGatewayStillServing(request: Request) {
+					const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+					try {
+						const response = await testRequest(request);
+
+						// the headers were already sent, so the response is aborted rather than replaced
+						expect(response.status).toBe(200);
+						await expect(response.text()).rejects.toThrow();
+						await vi.waitFor(() =>
+							expect(consoleError).toHaveBeenCalledWith(
+								'web-fragments: a fragment response body failed while it was being sent',
+								expect.anything(),
+							),
+						);
+					} finally {
+						consoleError.mockRestore();
+					}
+
+					// the gateway process survived and keeps serving
+					mockFragmentFooResponse(
+						'/_fragment/foo/after.js',
+						new Response('globalThis.after = true;', { headers: { 'content-type': 'text/javascript' } }),
+					);
+					const nextResponse = await testRequest(
+						new Request('http://localhost/_fragment/foo/after.js', { headers: { 'sec-fetch-dest': 'script' } }),
+					);
+					expect(await nextResponse.text()).toBe('globalThis.after = true;');
+				}
+
+				it(`should abort only the response when a URL endpoint's asset body fails`, async () => {
+					mockFragmentFooResponse(
+						'/_fragment/foo/failing.js',
+						new Response(failingBody('console.log("partial'), { headers: { 'content-type': 'text/javascript' } }),
+					);
+
+					await expectAbortedResponseAndGatewayStillServing(
+						new Request('http://localhost/_fragment/foo/failing.js', { headers: { 'sec-fetch-dest': 'script' } }),
+					);
+				});
+
+				it(`should abort only the response when a URL endpoint's soft navigation body fails`, async () => {
+					mockFragmentFooResponse(
+						'/foo/failing',
+						new Response(failingBody('<html><body><p>partial'), { headers: { 'content-type': 'text/html' } }),
+					);
+
+					await expectAbortedResponseAndGatewayStillServing(
+						new Request('http://localhost/foo/failing', { headers: { 'sec-fetch-dest': 'empty' } }),
+					);
+				});
+
+				it(`should abort only the response when a fetcher's asset body fails`, async () => {
+					await expectAbortedResponseAndGatewayStillServing(
+						new Request('http://localhost/_fragment/failing-fetcher/app.js', {
+							headers: { 'sec-fetch-dest': 'script' },
+						}),
+					);
+				});
+
+				it(`should abort only the response when a fetcher's soft navigation body fails`, async () => {
+					await expectAbortedResponseAndGatewayStillServing(
+						new Request('http://localhost/failing-fetcher/page', { headers: { 'sec-fetch-dest': 'empty' } }),
+					);
+				});
+			});
+		}
+
 		describe(`fragment asset requests`, () => {
 			it(`should serve a fragment asset`, async () => {
 				// fetch an image from the fooFragment
@@ -1127,6 +1208,17 @@ for (const environment of environments) {
 					'custom-header-1': 'value-1',
 					'custom-header-2': 'value-2',
 				},
+			});
+
+			fragmentGateway.registerFragment({
+				fragmentId: 'fragmentFailingBodyFetcher',
+				routePatterns: ['/failing-fetcher/:_*', '/_fragment/failing-fetcher/:_*'],
+				endpoint: async function failingBodyFetcher(request: Request) {
+					const isHtml = !new URL(request.url).pathname.startsWith('/_fragment/');
+					return new Response(failingBody(isHtml ? '<html><body><p>partial' : 'console.log("partial'), {
+						headers: { 'content-type': isHtml ? 'text/html' : 'text/javascript' },
+					});
+				} as typeof fetch,
 			});
 
 			fragmentGateway.registerFragment({
